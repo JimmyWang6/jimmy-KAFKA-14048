@@ -68,6 +68,7 @@ import org.apache.kafka.common.record.internal.RecordBatch;
 import org.apache.kafka.common.record.internal.Records;
 import org.apache.kafka.common.record.internal.SimpleRecord;
 import org.apache.kafka.common.requests.AbstractResponse;
+import org.apache.kafka.common.requests.DescribeShareGroupOffsetsRequest;
 import org.apache.kafka.common.requests.DescribeShareGroupOffsetsResponse;
 import org.apache.kafka.common.requests.MetadataResponse;
 import org.apache.kafka.common.requests.RequestHeader;
@@ -3976,8 +3977,9 @@ public class ShareConsumeRequestManagerTest {
         assertFalse(shareConsumeRequestManager.hasCompletedFetches());
     }
 
-    @Test
-    public void testRecordLimitSkipsZeroLagPartitionsAndKeepsTheOriginalRotation() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testRecordLimitSkipsZeroLagPartitionsAndKeepsTheOriginalRotation(boolean lookupFails) {
         LogContext logContext = new LogContext();
         buildDependencies(new MetricConfig(), new ShareSubscriptionState(logContext), logContext);
         TopicPartition tp2 = new TopicPartition(topicName, 2);
@@ -4006,15 +4008,13 @@ public class ShareConsumeRequestManagerTest {
             var first = manager.poll(time.milliseconds()).unsentRequests;
             assertEquals(node0, fullShareFetch(first).node().orElseThrow());
             var lagLookup = first.stream().filter(request ->
-                request.requestBuilder().apiKey() == ApiKeys.DESCRIBE_SHARE_GROUP_OFFSETS).findFirst().orElseThrow();
-            var topic = new DescribeShareGroupOffsetsResponseTopic().setTopicName(topicName).setPartitions(List.of(
-                new DescribeShareGroupOffsetsResponsePartition().setPartitionIndex(0).setLag(100),
-                new DescribeShareGroupOffsetsResponsePartition().setPartitionIndex(1).setLag(1),
-                new DescribeShareGroupOffsetsResponsePartition().setPartitionIndex(2).setLag(0),
-                new DescribeShareGroupOffsetsResponsePartition().setPartitionIndex(3).setLag(0)));
-            var group = new DescribeShareGroupOffsetsResponseGroup().setGroupId(groupId).setTopics(List.of(topic));
-            completeRequest(lagLookup, new DescribeShareGroupOffsetsResponse(
-                new DescribeShareGroupOffsetsResponseData().setGroups(List.of(group))));
+                request.requestBuilder() instanceof DescribeShareGroupOffsetsRequest.Builder).findFirst().orElseThrow();
+            var lagBuilder = (DescribeShareGroupOffsetsRequest.Builder) lagLookup.requestBuilder();
+            assertEquals(Optional.of(node0), lagLookup.node());
+            var lagGroup = lagBuilder.build(lagBuilder.latestAllowedVersion()).groups().get(0);
+            assertEquals(groupId, lagGroup.groupId());
+            assertEquals(List.of(0, 1, 2, 3), lagGroup.topics().get(0).partitions());
+            completeRequest(lagLookup, lagResponse(100, 1, 0, 0));
             var emptyResponse = ShareFetchResponse.of(Errors.NONE, 0, new LinkedHashMap<>(), List.of(), 0);
             for (var request : first) {
                 if (request.requestBuilder() instanceof ShareFetchRequest.Builder) {
@@ -4041,11 +4041,43 @@ public class ShareConsumeRequestManagerTest {
             assertEquals(1, ackData.topics().find(topicId).partitions().find(2).acknowledgementBatches().size());
             assertEquals(List.of(2), ackData.forgottenTopicsData().get(0).partitions());
 
+            var pendingLagLookup = second.stream().filter(request ->
+                request.requestBuilder() instanceof DescribeShareGroupOffsetsRequest.Builder).findFirst().orElseThrow();
             completeRequest(ackRequest, emptyResponse);
             completeRequest(fetch, emptyResponse);
             var third = manager.poll(time.milliseconds()).unsentRequests;
-            assertEquals(node0, fullShareFetch(third).node().orElseThrow());
+            var thirdFetch = fullShareFetch(third);
+            assertEquals(node0, thirdFetch.node().orElseThrow());
+            assertTrue(((ShareFetchRequest.Builder) thirdFetch.requestBuilder()).data().topics().isEmpty());
+            assertTrue(third.stream().noneMatch(request -> request.requestBuilder() instanceof DescribeShareGroupOffsetsRequest.Builder));
+
+            if (lookupFails) {
+                pendingLagLookup.future().completeExceptionally(new NetworkException("Lag lookup failed"));
+            } else {
+                completeRequest(pendingLagLookup, lagResponse(0, 0, 0, 0));
+            }
+            third.forEach(request -> completeRequest(request, emptyResponse));
+            var fourth = manager.poll(time.milliseconds()).unsentRequests;
+            assertEquals(node0, fullShareFetch(fourth).node().orElseThrow());
+            var restoredPartitions = fourth.stream().map(NetworkClientDelegate.UnsentRequest::requestBuilder)
+                .filter(ShareFetchRequest.Builder.class::isInstance)
+                .map(ShareFetchRequest.Builder.class::cast)
+                .flatMap(builder -> builder.data().topics().stream())
+                .flatMap(topic -> topic.partitions().stream())
+                .map(ShareFetchRequestData.FetchPartition::partitionIndex)
+                .collect(Collectors.toSet());
+            assertEquals(Set.of(2, 3), restoredPartitions);
         }
+    }
+
+    private DescribeShareGroupOffsetsResponse lagResponse(long... lags) {
+        var partitions = new ArrayList<DescribeShareGroupOffsetsResponsePartition>();
+        for (int i = 0; i < lags.length; i++) {
+            partitions.add(new DescribeShareGroupOffsetsResponsePartition().setPartitionIndex(i).setLag(lags[i]));
+        }
+        var topic = new DescribeShareGroupOffsetsResponseTopic().setTopicName(topicName).setPartitions(partitions);
+        var group = new DescribeShareGroupOffsetsResponseGroup().setGroupId(groupId).setTopics(List.of(topic));
+        return new DescribeShareGroupOffsetsResponse(new DescribeShareGroupOffsetsResponseData().setGroups(List.of(group)));
     }
 
     private NetworkClientDelegate.UnsentRequest fullShareFetch(List<NetworkClientDelegate.UnsentRequest> requests) {
