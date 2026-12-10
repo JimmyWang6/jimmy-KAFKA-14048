@@ -47,6 +47,10 @@ import org.apache.kafka.common.errors.UnknownServerException;
 import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.header.internals.RecordHeader;
 import org.apache.kafka.common.internals.ClusterResourceListeners;
+import org.apache.kafka.common.message.DescribeShareGroupOffsetsResponseData;
+import org.apache.kafka.common.message.DescribeShareGroupOffsetsResponseData.DescribeShareGroupOffsetsResponseGroup;
+import org.apache.kafka.common.message.DescribeShareGroupOffsetsResponseData.DescribeShareGroupOffsetsResponsePartition;
+import org.apache.kafka.common.message.DescribeShareGroupOffsetsResponseData.DescribeShareGroupOffsetsResponseTopic;
 import org.apache.kafka.common.message.RequestHeaderData;
 import org.apache.kafka.common.message.ShareAcknowledgeResponseData;
 import org.apache.kafka.common.message.ShareFetchRequestData;
@@ -63,6 +67,8 @@ import org.apache.kafka.common.record.internal.Record;
 import org.apache.kafka.common.record.internal.RecordBatch;
 import org.apache.kafka.common.record.internal.Records;
 import org.apache.kafka.common.record.internal.SimpleRecord;
+import org.apache.kafka.common.requests.AbstractResponse;
+import org.apache.kafka.common.requests.DescribeShareGroupOffsetsResponse;
 import org.apache.kafka.common.requests.MetadataResponse;
 import org.apache.kafka.common.requests.RequestHeader;
 import org.apache.kafka.common.requests.RequestTestUtils;
@@ -132,6 +138,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 @SuppressWarnings({"ClassDataAbstractionCoupling", "ClassFanOutComplexity", "JavaNCSS"})
 public class ShareConsumeRequestManagerTest {
@@ -3967,6 +3974,94 @@ public class ShareConsumeRequestManagerTest {
         // - node 1 - does not send, as we do not have any acks to send, it will wait until node0 has returned a response.
         assertEquals(1, sendFetches());
         assertFalse(shareConsumeRequestManager.hasCompletedFetches());
+    }
+
+    @Test
+    public void testRecordLimitSkipsZeroLagPartitionsAndKeepsTheOriginalRotation() {
+        LogContext logContext = new LogContext();
+        buildDependencies(new MetricConfig(), new ShareSubscriptionState(logContext), logContext);
+        TopicPartition tp2 = new TopicPartition(topicName, 2);
+        TopicPartition tp3 = new TopicPartition(topicName, 3);
+        TopicIdPartition tip2 = new TopicIdPartition(topicId, tp2);
+        subscriptions.subscribe(Set.of(topicName));
+        subscriptions.assignFromSubscribed(new LinkedHashSet<>(List.of(tp0, tp1, tp2, tp3)));
+        client.updateMetadata(RequestTestUtils.metadataUpdateWithIds(2, Map.of(topicName, 4),
+            tp -> validLeaderEpoch, topicIds, false));
+        Node node0 = metadata.fetch().leaderFor(tp0);
+        Node node1 = metadata.fetch().leaderFor(tp1);
+        assertEquals(node0, metadata.fetch().leaderFor(tp2));
+        assertEquals(node1, metadata.fetch().leaderFor(tp3));
+
+        CoordinatorRequestManager coordinatorManager = mock(CoordinatorRequestManager.class);
+        when(coordinatorManager.coordinator()).thenReturn(Optional.of(node0));
+        int maxWaitMs = 500;
+        ShareFetchConfig config = new ShareFetchConfig(1, 1024, maxWaitMs, 10, 10, true,
+            CommonClientConfigs.DEFAULT_CLIENT_RACK, IsolationLevel.READ_UNCOMMITTED, ShareAcquireMode.RECORD_LIMIT);
+        try (var manager = new ShareConsumeRequestManager(time, logContext, groupId, metadata, subscriptions, config,
+                new ShareFetchBuffer(logContext), mock(ShareAcknowledgementEventHandler.class), metricsManager,
+                retryBackoffMs, 1000, Optional.of(coordinatorManager))) {
+            manager.onMemberEpochUpdated(Optional.empty(), Uuid.randomUuid().toString());
+            manager.fetch(Map.of());
+
+            var first = manager.poll(time.milliseconds()).unsentRequests;
+            assertEquals(node0, fullShareFetch(first).node().orElseThrow());
+            var lagLookup = first.stream().filter(request ->
+                request.requestBuilder().apiKey() == ApiKeys.DESCRIBE_SHARE_GROUP_OFFSETS).findFirst().orElseThrow();
+            var topic = new DescribeShareGroupOffsetsResponseTopic().setTopicName(topicName).setPartitions(List.of(
+                new DescribeShareGroupOffsetsResponsePartition().setPartitionIndex(0).setLag(100),
+                new DescribeShareGroupOffsetsResponsePartition().setPartitionIndex(1).setLag(1),
+                new DescribeShareGroupOffsetsResponsePartition().setPartitionIndex(2).setLag(0),
+                new DescribeShareGroupOffsetsResponsePartition().setPartitionIndex(3).setLag(0)));
+            var group = new DescribeShareGroupOffsetsResponseGroup().setGroupId(groupId).setTopics(List.of(topic));
+            completeRequest(lagLookup, new DescribeShareGroupOffsetsResponse(
+                new DescribeShareGroupOffsetsResponseData().setGroups(List.of(group))));
+            var emptyResponse = ShareFetchResponse.of(Errors.NONE, 0, new LinkedHashMap<>(), List.of(), 0);
+            for (var request : first) {
+                if (request.requestBuilder() instanceof ShareFetchRequest.Builder) {
+                    var response = request.node().orElseThrow().equals(node0)
+                        ? fullShareFetchResponse(tip2, records, acquiredRecords, Errors.NONE) : emptyResponse;
+                    completeRequest(request, response);
+                }
+            }
+
+            Acknowledgements acknowledgements = Acknowledgements.empty();
+            acknowledgements.add(1, AcknowledgeType.ACCEPT);
+            manager.fetch(Map.of(tip2, new NodeAcknowledgements(node0.id(), acknowledgements)));
+            var second = manager.poll(time.milliseconds()).unsentRequests;
+            var fetch = fullShareFetch(second);
+            assertEquals(node1, fetch.node().orElseThrow());
+            var data = ((ShareFetchRequest.Builder) fetch.requestBuilder()).data();
+            assertEquals(maxWaitMs, data.maxWaitMs());
+            assertEquals(List.of(3), data.forgottenTopicsData().get(0).partitions());
+
+            var ackRequest = second.stream().filter(request -> request.node().orElseThrow().equals(node0)
+                && request.requestBuilder() instanceof ShareFetchRequest.Builder).findFirst().orElseThrow();
+            var ackData = ((ShareFetchRequest.Builder) ackRequest.requestBuilder()).data();
+            assertEquals(0, ackData.maxRecords());
+            assertEquals(1, ackData.topics().find(topicId).partitions().find(2).acknowledgementBatches().size());
+            assertEquals(List.of(2), ackData.forgottenTopicsData().get(0).partitions());
+
+            completeRequest(ackRequest, emptyResponse);
+            completeRequest(fetch, emptyResponse);
+            var third = manager.poll(time.milliseconds()).unsentRequests;
+            assertEquals(node0, fullShareFetch(third).node().orElseThrow());
+        }
+    }
+
+    private NetworkClientDelegate.UnsentRequest fullShareFetch(List<NetworkClientDelegate.UnsentRequest> requests) {
+        var fetches = requests.stream()
+            .filter(request -> request.requestBuilder() instanceof ShareFetchRequest.Builder
+                && ((ShareFetchRequest.Builder) request.requestBuilder()).data().maxRecords() > 0)
+            .collect(Collectors.toList());
+        assertEquals(1, fetches.size());
+        return fetches.get(0);
+    }
+
+    private void completeRequest(NetworkClientDelegate.UnsentRequest request, AbstractResponse response) {
+        var builder = request.requestBuilder();
+        var header = new RequestHeader(builder.apiKey(), builder.latestAllowedVersion(), "client", 0);
+        request.future().complete(new ClientResponse(header, null, request.node().orElseThrow().idString(),
+            0, 0, false, null, null, response));
     }
 
     @Test

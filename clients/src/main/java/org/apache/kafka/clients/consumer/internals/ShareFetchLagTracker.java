@@ -30,11 +30,9 @@ import org.apache.kafka.common.requests.DescribeShareGroupOffsetsResponse;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.Set;
 
 /**
@@ -43,8 +41,7 @@ import java.util.Set;
  */
 final class ShareFetchLagTracker {
     private final String groupId;
-    private final Set<Integer> fetchedBrokers = new HashSet<>();
-    private Map<TopicPartition, Long> latestLags = Map.of();
+    private Set<TopicPartition> latestZeroLagPartitions = Set.of();
     private UnsentRequest pendingLookup;
 
     ShareFetchLagTracker(String groupId) {
@@ -52,12 +49,7 @@ final class ShareFetchLagTracker {
     }
 
     Optional<UnsentRequest> maybeRefresh(Map<TopicPartition, Integer> candidates, Optional<Node> coordinator) {
-        if (pendingLookup != null || coordinator.isEmpty()) {
-            return Optional.empty();
-        }
-
-        boolean hasMultipleBrokers = candidates.values().stream().distinct().limit(2).count() == 2;
-        if (!hasMultipleBrokers) {
+        if (pendingLookup != null || coordinator.isEmpty() || !hasMultipleBrokers(candidates)) {
             return Optional.empty();
         }
 
@@ -77,83 +69,53 @@ final class ShareFetchLagTracker {
         return Optional.of(pendingLookup);
     }
 
-    OptionalInt preferredBroker(Map<TopicPartition, Integer> candidates) {
+    Set<TopicPartition> zeroLagPartitions(Map<TopicPartition, Integer> candidates) {
         if (pendingLookup != null && pendingLookup.future().isDone()) {
-            latestLags = consumeCompletedLookup();
+            latestZeroLagPartitions = consumeCompletedLookup();
         }
-        if (latestLags.isEmpty() || !latestLags.keySet().containsAll(candidates.keySet())) {
-            // Without lag for every candidate, fall back to the existing partition rotation.
-            return OptionalInt.empty();
+        // Keep the normal last-resort fetch when the snapshot reports all partitions empty.
+        if (latestZeroLagPartitions.isEmpty() || !hasMultipleBrokers(candidates)
+            || latestZeroLagPartitions.containsAll(candidates.keySet())) {
+            return Set.of();
         }
-
-        Map<Integer, Long> brokerLags = new LinkedHashMap<>();
-        candidates.forEach((partition, broker) -> brokerLags.merge(
-            broker, latestLags.get(partition), (total, value) -> total + Math.min(value, Long.MAX_VALUE - total)));
-        return selectBroker(brokerLags);
+        return latestZeroLagPartitions;
     }
 
-    private Map<TopicPartition, Long> consumeCompletedLookup() {
+    private static boolean hasMultipleBrokers(Map<TopicPartition, Integer> candidates) {
+        return candidates.values().stream().distinct().limit(2).count() == 2;
+    }
+
+    private Set<TopicPartition> consumeCompletedLookup() {
         UnsentRequest completedLookup = pendingLookup;
         pendingLookup = null;
         if (completedLookup.future().isCompletedExceptionally()) {
-            return Map.of();
+            return Set.of();
         }
         ClientResponse clientResponse = completedLookup.future().getNow(null);
         if (clientResponse == null || !(clientResponse.responseBody() instanceof DescribeShareGroupOffsetsResponse)) {
-            return Map.of();
+            return Set.of();
         }
         DescribeShareGroupOffsetsResponse response = (DescribeShareGroupOffsetsResponse) clientResponse.responseBody();
         if (response.throttleTimeMs() > 0 || response.hasGroupError(groupId)) {
-            return Map.of();
+            return Set.of();
         }
-        return partitionLags(response);
+        return zeroLagPartitions(response);
     }
 
-    private Map<TopicPartition, Long> partitionLags(DescribeShareGroupOffsetsResponse response) {
-        Map<TopicPartition, Long> partitionLags = new HashMap<>();
+    private Set<TopicPartition> zeroLagPartitions(DescribeShareGroupOffsetsResponse response) {
+        Set<TopicPartition> zeroLagPartitions = new HashSet<>();
         for (var group : response.data().groups()) {
             if (!groupId.equals(group.groupId())) {
                 continue;
             }
             for (var topic : group.topics()) {
                 for (var partition : topic.partitions()) {
-                    if (partition.errorCode() == Errors.NONE.code() && partition.lag() >= 0) {
-                        partitionLags.put(new TopicPartition(topic.topicName(), partition.partitionIndex()), partition.lag());
+                    if (partition.errorCode() == Errors.NONE.code() && partition.lag() == 0) {
+                        zeroLagPartitions.add(new TopicPartition(topic.topicName(), partition.partitionIndex()));
                     }
                 }
             }
         }
-        return partitionLags;
-    }
-
-    private OptionalInt selectBroker(Map<Integer, Long> brokerLags) {
-        fetchedBrokers.retainAll(brokerLags.keySet());
-        int largestLagBroker = -1;
-        long largestLag = 0;
-        int largestUnservedBroker = -1;
-        long largestUnservedLag = 0;
-        for (var entry : brokerLags.entrySet()) {
-            int broker = entry.getKey();
-            long lag = entry.getValue();
-            if (lag > largestLag) {
-                largestLagBroker = broker;
-                largestLag = lag;
-            }
-            if (lag > largestUnservedLag && !fetchedBrokers.contains(broker)) {
-                largestUnservedBroker = broker;
-                largestUnservedLag = lag;
-            }
-        }
-
-        if (largestUnservedBroker != -1) {
-            return OptionalInt.of(largestUnservedBroker);
-        }
-        // Start a new round once all brokers with positive lag have had a turn.
-        fetchedBrokers.clear();
-        return largestLagBroker == -1 ? OptionalInt.empty() : OptionalInt.of(largestLagBroker);
-    }
-
-    void onFetchSent(int broker) {
-        fetchedBrokers.add(broker);
+        return zeroLagPartitions;
     }
 }

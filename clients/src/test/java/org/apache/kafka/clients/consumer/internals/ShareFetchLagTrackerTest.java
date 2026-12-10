@@ -24,6 +24,7 @@ import org.apache.kafka.common.message.DescribeShareGroupOffsetsResponseData;
 import org.apache.kafka.common.message.DescribeShareGroupOffsetsResponseData.DescribeShareGroupOffsetsResponseGroup;
 import org.apache.kafka.common.message.DescribeShareGroupOffsetsResponseData.DescribeShareGroupOffsetsResponsePartition;
 import org.apache.kafka.common.message.DescribeShareGroupOffsetsResponseData.DescribeShareGroupOffsetsResponseTopic;
+import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.requests.DescribeShareGroupOffsetsRequest;
 import org.apache.kafka.common.requests.DescribeShareGroupOffsetsResponse;
 
@@ -33,9 +34,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -56,7 +57,7 @@ class ShareFetchLagTrackerTest {
     }
 
     @Test
-    void aggregatesLagByBrokerAndRefreshesOncePerFetch() {
+    void refreshesAllCandidatesAndKeepsOnlyConfirmedZeroLagPartitions() {
         UnsentRequest request = startRefresh();
         assertEquals(Optional.of(COORDINATOR), request.node());
         var builder = (DescribeShareGroupOffsetsRequest.Builder) request.requestBuilder();
@@ -65,45 +66,31 @@ class ShareFetchLagTrackerTest {
         assertEquals(List.of(0, 1, 2), group.topics().get(0).partitions());
 
         assertTrue(tracker.maybeRefresh(candidates, Optional.of(COORDINATOR)).isEmpty());
-        complete(request, lag(0, 7), lag(1, 4), lag(2, 4));
-        assertEquals(2, tracker.preferredBroker(candidates).orElseThrow());
+        complete(request, lag(0, 7), lag(1, 0), lag(2, 4));
+        assertEquals(Set.of(PARTITION_1), tracker.zeroLagPartitions(candidates));
 
-        complete(startRefresh(), lag(0, 7), lag(1, 0), lag(2, 0));
-        assertEquals(1, tracker.preferredBroker(candidates).orElseThrow());
+        complete(startRefresh(), lag(0, -1), lag(1, 0).setErrorCode(Errors.UNKNOWN_TOPIC_OR_PARTITION.code()), lag(2, 0));
+        assertEquals(Set.of(PARTITION_2), tracker.zeroLagPartitions(candidates));
     }
 
     @Test
-    void givesEveryPositiveLagBrokerATurnBeforeStartingAnotherRound() {
-        complete(startRefresh(), lag(0, 100), lag(1, 1), lag(2, 0));
-        assertEquals(1, tracker.preferredBroker(candidates).orElseThrow());
-        tracker.onFetchSent(1);
-        assertEquals(2, tracker.preferredBroker(candidates).orElseThrow());
-        tracker.onFetchSent(2);
-        assertEquals(1, tracker.preferredBroker(candidates).orElseThrow());
-    }
-
-    @Test
-    void keepsRotationForTiesAndFallsBackForUnknownOrZeroLag() {
-        complete(startRefresh(), lag(0, 5), lag(1, 3), lag(2, 2));
-        assertEquals(1, tracker.preferredBroker(candidates).orElseThrow());
-        complete(startRefresh(), lag(0, 1), lag(1, -1), lag(2, 0));
-        assertFalse(tracker.preferredBroker(candidates).isPresent());
+    void keepsAllPartitionsEligibleWhenTheSnapshotReportsAllZero() {
         complete(startRefresh(), lag(0, 0), lag(1, 0), lag(2, 0));
-        assertFalse(tracker.preferredBroker(candidates).isPresent());
+        assertTrue(tracker.zeroLagPartitions(candidates).isEmpty());
     }
 
     @Test
     void usesLastCompletedLookupWhileRefreshIsPendingAndFallsBackAfterFailure() {
         UnsentRequest request = startRefresh();
-        assertFalse(tracker.preferredBroker(candidates).isPresent());
+        assertTrue(tracker.zeroLagPartitions(candidates).isEmpty());
         assertTrue(tracker.maybeRefresh(candidates, Optional.of(COORDINATOR)).isEmpty());
         complete(request, lag(0, 0), lag(1, 8), lag(2, 0));
-        assertEquals(2, tracker.preferredBroker(candidates).orElseThrow());
+        assertEquals(Set.of(PARTITION_0, PARTITION_2), tracker.zeroLagPartitions(candidates));
 
         UnsentRequest refresh = startRefresh();
-        assertEquals(2, tracker.preferredBroker(candidates).orElseThrow());
+        assertEquals(Set.of(PARTITION_0, PARTITION_2), tracker.zeroLagPartitions(candidates));
         refresh.future().completeExceptionally(new IllegalStateException("Lookup failed"));
-        assertFalse(tracker.preferredBroker(candidates).isPresent());
+        assertTrue(tracker.zeroLagPartitions(candidates).isEmpty());
         assertTrue(tracker.maybeRefresh(candidates, Optional.of(COORDINATOR)).isPresent());
     }
 

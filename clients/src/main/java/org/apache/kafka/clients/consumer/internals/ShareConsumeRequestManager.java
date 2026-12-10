@@ -60,7 +60,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -176,32 +175,36 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
         Cluster cluster = metadata.fetch();
         resolveShareSessionLeaders(cluster);
 
-        OptionalInt preferredBroker = OptionalInt.empty();
         Map<TopicPartition, Integer> candidates = Map.of();
-        if (isShareAcquireModeRecordLimit() && fetchRecordsNodeId.get() == -1 && coordinatorRequestManager.isPresent()) {
+        Set<TopicPartition> zeroLagPartitions = Set.of();
+        if (isShareAcquireModeRecordLimit() && coordinatorRequestManager.isPresent()) {
             candidates = fetchCandidates(cluster);
-            preferredBroker = lagTracker.preferredBroker(candidates);
+            zeroLagPartitions = lagTracker.zeroLagPartitions(candidates);
         }
 
         Set<Integer> missingNodes = new HashSet<>();
-        for (TopicPartition partition : subscriptions.fetchablePartitions()) {
-            TopicIdPartition tip = shareSessionTopicIdMap.get(partition);
-            if (tip == null) {
+        for (TopicPartition topicPartition : subscriptions.fetchablePartitions()) {
+            TopicIdPartition partition = shareSessionTopicIdMap.get(topicPartition);
+            if (partition == null) {
                 continue;
             }
-            LeaderIdAndEpoch leader = shareSessionLeaderMap.get(tip);
+            LeaderIdAndEpoch leader = shareSessionLeaderMap.get(partition);
             if (leader == null) {
                 continue;
             }
             int nodeId = leader.leaderId;
             Node node = cluster.nodeById(nodeId);
             if (node == null) {
-                shareSessionLeaderMap.remove(tip);
+                shareSessionLeaderMap.remove(partition);
                 missingNodes.add(nodeId);
                 continue;
             }
+            if (zeroLagPartitions.contains(topicPartition)) {
+                // Pending acknowledgements are still handled below.
+                continue;
+            }
             if (nodesWithPendingRequests.contains(nodeId)) {
-                log.trace("Skipping fetch for partition {} because previous request to {} has not been processed", partition, nodeId);
+                log.trace("Skipping fetch for partition {} because previous request to {} has not been processed", topicPartition, nodeId);
             } else {
                 ShareSessionHandler handler = handlerMap.computeIfAbsent(node,
                     k -> sessionHandlers.computeIfAbsent(nodeId, n -> new ShareSessionHandler(logContext, n, memberId)));
@@ -210,28 +213,25 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
 
                 Map<TopicIdPartition, Acknowledgements> nodeAcksFromFetchMap = fetchAcknowledgementsToSend.get(nodeId);
                 if (nodeAcksFromFetchMap != null) {
-                    acknowledgementsToSend = nodeAcksFromFetchMap.remove(tip);
+                    acknowledgementsToSend = nodeAcksFromFetchMap.remove(partition);
 
                     if (acknowledgementsToSend != null) {
                         // Check if the share session epoch is valid for sending acknowledgements.
-                        if (!maybeAddAcknowledgements(handler, node, tip, acknowledgementsToSend)) {
+                        if (!maybeAddAcknowledgements(handler, node, partition, acknowledgementsToSend)) {
                             acknowledgementsToSend = null;
                         }
                     }
                 }
 
-                handler.addPartitionToFetch(tip, acknowledgementsToSend);
-                topicNamesMap.putIfAbsent(new IdAndPartition(tip.topicId(), tip.partition()), tip.topic());
+                handler.addPartitionToFetch(partition, acknowledgementsToSend);
+                topicNamesMap.putIfAbsent(new IdAndPartition(partition.topicId(), partition.partition()), partition.topic());
 
-                // Use the preferred broker if lag was available, otherwise start with the first eligible partition.
-                // Rotate the chosen partition so that equally ranked brokers continue to take turns.
-                if (isShareAcquireModeRecordLimit()
-                    && (preferredBroker.isEmpty() || preferredBroker.getAsInt() == nodeId)
-                    && fetchRecordsNodeId.compareAndSet(-1, nodeId)) {
-                    subscriptions.movePartitionToEnd(partition);
+                // Move the partition that selected the fetch broker to the end of the rotation.
+                if (isShareAcquireModeRecordLimit() && fetchRecordsNodeId.compareAndSet(-1, nodeId)) {
+                    subscriptions.movePartitionToEnd(topicPartition);
                 }
 
-                log.debug("Added fetch request for partition {} to node {}", tip, nodeId);
+                log.debug("Added fetch request for partition {} to node {}", partition, nodeId);
             }
         }
 
@@ -293,7 +293,6 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
             };
             requests.add(new UnsentRequest(requestBuilder, Optional.of(target)).whenComplete(responseHandler));
             if (isShareAcquireModeRecordLimit() && requestBuilder.data().maxRecords() > 0) {
-                lagTracker.onFetchSent(target.id());
                 lagTracker.maybeRefresh(candidates, coordinatorRequestManager.flatMap(CoordinatorRequestManager::coordinator))
                     .ifPresent(requests::add);
             }
@@ -315,8 +314,7 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
         for (TopicPartition topicPartition : subscriptions.fetchablePartitions()) {
             TopicIdPartition partition = shareSessionTopicIdMap.get(topicPartition);
             LeaderIdAndEpoch leader = shareSessionLeaderMap.get(partition);
-            if (leader != null && !nodesWithPendingRequests.contains(leader.leaderId)
-                && cluster.nodeById(leader.leaderId) != null) {
+            if (leader != null && cluster.nodeById(leader.leaderId) != null) {
                 candidates.put(topicPartition, leader.leaderId);
             }
         }
