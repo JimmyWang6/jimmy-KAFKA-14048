@@ -39,10 +39,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Consumer;
 
 import static org.apache.kafka.test.TestUtils.waitForCondition;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -198,6 +201,7 @@ public class ShareConsumerFairnessTest extends ShareConsumerTestBase {
     private void verifyRecordLimitBacklogAcrossBrokers(String topic, int highBacklog, int lowBacklog) throws Exception {
         String groupId = topic + "-group";
         int maxPollRecords = 5;
+        int fetchMaxWaitMs = lowBacklog == 0 ? 5000 : 500;
         cluster.createTopicWithAssignment(topic, Map.of(0, List.of(0), 1, List.of(1)));
         alterShareAutoOffsetReset(groupId, "earliest");
         var lowBacklogBroker = (BrokerServer) cluster.brokers().get(1);
@@ -208,6 +212,7 @@ public class ShareConsumerFairnessTest extends ShareConsumerTestBase {
              Producer<byte[], byte[]> producer = createProducer();
              ShareConsumer<byte[], byte[]> consumer = createShareConsumer(groupId, Map.of(
                  ConsumerConfig.MAX_POLL_RECORDS_CONFIG, maxPollRecords,
+                 ConsumerConfig.FETCH_MAX_WAIT_MS_CONFIG, fetchMaxWaitMs,
                  ConsumerConfig.SHARE_ACQUIRE_MODE_CONFIG, RECORD_LIMIT,
                  ConsumerConfig.SHARE_ACKNOWLEDGEMENT_MODE_CONFIG, EXPLICIT))) {
             consumer.subscribe(Set.of(topic));
@@ -235,8 +240,7 @@ public class ShareConsumerFairnessTest extends ShareConsumerTestBase {
             Map<Integer, List<Long>> offsetsByPartition = Map.of(0, highBacklogOffsets, 1, lowBacklogOffsets);
             List<Integer> pollSizes = new ArrayList<>();
             List<KafkaException> commitErrors = new ArrayList<>();
-            Runnable pollAndAcknowledge = () -> {
-                var records = consumer.poll(Duration.ofMillis(200));
+            Consumer<ConsumerRecords<byte[], byte[]>> acknowledge = records -> {
                 pollSizes.add(records.count());
                 for (var record : records) {
                     offsetsByPartition.get(record.partition()).add(record.offset());
@@ -246,6 +250,7 @@ public class ShareConsumerFairnessTest extends ShareConsumerTestBase {
                     consumer.commitSync().values().forEach(error -> error.ifPresent(commitErrors::add));
                 }
             };
+            Runnable pollAndAcknowledge = () -> acknowledge.accept(consumer.poll(Duration.ofMillis(200)));
 
             if (highBacklog > lowBacklog) {
                 waitForCondition(() -> {
@@ -270,6 +275,16 @@ public class ShareConsumerFairnessTest extends ShareConsumerTestBase {
                 }, "The empty partition was not removed from the fetch session");
                 assertTrue(highBacklogOffsets.size() < highBacklog,
                     "The larger backlog drained before the empty partition was skipped");
+
+                if (lowBacklog == 0) {
+                    // With the empty partition skipped, fetch up to two batches before a long poll could expire.
+                    Duration pollBudget = Duration.ofMillis(fetchMaxWaitMs / 2L);
+                    for (int i = 0; i < 2 && highBacklogOffsets.size() < highBacklog; i++) {
+                        var records = assertTimeout(pollBudget, () -> consumer.poll(pollBudget));
+                        assertFalse(records.isEmpty(), "Expected records before the empty broker's fetch wait elapsed");
+                        acknowledge.accept(records);
+                    }
+                }
             } else {
                 waitForCondition(() -> {
                     pollAndAcknowledge.run();
