@@ -4341,7 +4341,7 @@ public class ShareConsumeRequestManagerTest {
                                                   ShareFetchCollector<K, V> fetchCollector,
                                                   String memberId) {
             super(time, logContext, groupId, metadata, subscriptions, shareFetchConfig, shareFetchBuffer,
-                acknowledgementEventHandler, metricsManager, retryBackoffMs, 1000);
+                acknowledgementEventHandler, metricsManager, retryBackoffMs, 1000, Optional.empty());
             this.shareFetchCollector = fetchCollector;
             if (memberId != null) {
                 onMemberEpochUpdated(Optional.empty(), memberId);

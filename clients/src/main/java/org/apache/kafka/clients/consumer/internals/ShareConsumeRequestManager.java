@@ -60,6 +60,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -89,6 +90,8 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
     private final LogContext logContext;
     private final String groupId;
     private final ShareConsumerMetadata metadata;
+    private final Optional<CoordinatorRequestManager> coordinatorRequestManager;
+    private final ShareFetchLagTracker lagTracker;
     private final ShareSubscriptionState subscriptions;
     private final ShareFetchConfig shareFetchConfig;
     protected final ShareFetchBuffer shareFetchBuffer;
@@ -123,12 +126,15 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
                                final ShareAcknowledgementEventHandler acknowledgeEventHandler,
                                final ShareFetchMetricsManager metricsManager,
                                final long retryBackoffMs,
-                               final long retryBackoffMaxMs) {
+                               final long retryBackoffMaxMs,
+                               final Optional<CoordinatorRequestManager> coordinatorRequestManager) {
         this.time = time;
         this.log = logContext.logger(ShareConsumeRequestManager.class);
         this.logContext = logContext;
         this.groupId = groupId;
         this.metadata = metadata;
+        this.coordinatorRequestManager = coordinatorRequestManager;
+        this.lagTracker = new ShareFetchLagTracker(groupId);
         this.subscriptions = subscriptions;
         this.shareFetchConfig = shareFetchConfig;
         this.shareFetchBuffer = shareFetchBuffer;
@@ -170,6 +176,17 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
         Cluster cluster = metadata.fetch();
         resolveShareSessionLeaders(cluster);
 
+        OptionalInt preferredBroker = OptionalInt.empty();
+        if (isShareAcquireModeRecordLimit() && fetchRecordsNodeId.get() == -1 && coordinatorRequestManager.isPresent()) {
+            Map<TopicPartition, Integer> candidates = fetchCandidates(cluster);
+            Optional<PollResult> lagPoll = lagTracker.maybeRefresh(
+                candidates, coordinatorRequestManager.flatMap(CoordinatorRequestManager::coordinator), currentTimeMs);
+            if (lagPoll.isPresent()) {
+                return lagPoll.get();
+            }
+            preferredBroker = lagTracker.preferredBroker(candidates, currentTimeMs);
+        }
+
         Set<Integer> missingNodes = new HashSet<>();
         for (TopicPartition partition : subscriptions.fetchablePartitions()) {
             TopicIdPartition tip = shareSessionTopicIdMap.get(partition);
@@ -210,9 +227,11 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
                 handler.addPartitionToFetch(tip, acknowledgementsToSend);
                 topicNamesMap.putIfAbsent(new IdAndPartition(tip.topicId(), tip.partition()), tip.topic());
 
-                // If we have not chosen a node for fetching records yet, choose now, and rotate the assigned partitions
-                // so the next poll starts on a different partition. This is only applicable for record_limit mode.
-                if (isShareAcquireModeRecordLimit() && fetchRecordsNodeId.compareAndSet(-1, nodeId)) {
+                // Use the preferred broker if lag was available, otherwise start with the first eligible partition.
+                // Rotate the chosen partition so that equally ranked brokers continue to take turns.
+                if (isShareAcquireModeRecordLimit()
+                    && (preferredBroker.isEmpty() || preferredBroker.getAsInt() == nodeId)
+                    && fetchRecordsNodeId.compareAndSet(-1, nodeId)) {
                     subscriptions.movePartitionToEnd(partition);
                 }
 
@@ -266,6 +285,9 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
 
             log.trace("Building ShareFetch request to send to node {}", target.id());
 
+            if (isShareAcquireModeRecordLimit() && requestBuilder.data().maxRecords() > 0) {
+                lagTracker.onFetchSent(target.id(), currentTimeMs);
+            }
             nodesWithPendingRequests.add(target.id());
 
             BiConsumer<ClientResponse, Throwable> responseHandler = (clientResponse, error) -> {
@@ -287,6 +309,19 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
         failAcknowledgementsForNodesWithoutSession();
 
         return new PollResult(requests);
+    }
+
+    private Map<TopicPartition, Integer> fetchCandidates(Cluster cluster) {
+        Map<TopicPartition, Integer> candidates = new LinkedHashMap<>();
+        for (TopicPartition partition : subscriptions.fetchablePartitions()) {
+            TopicIdPartition tip = shareSessionTopicIdMap.get(partition);
+            LeaderIdAndEpoch leader = shareSessionLeaderMap.get(tip);
+            if (leader != null && !nodesWithPendingRequests.contains(leader.leaderId)
+                && cluster.nodeById(leader.leaderId) != null) {
+                candidates.put(partition, leader.leaderId);
+            }
+        }
+        return candidates;
     }
 
     private boolean isShareAcquireModeRecordLimit() {
