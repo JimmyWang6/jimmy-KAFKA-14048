@@ -17,7 +17,6 @@
 package org.apache.kafka.clients.consumer.internals;
 
 import org.apache.kafka.clients.ClientResponse;
-import org.apache.kafka.clients.consumer.internals.NetworkClientDelegate.PollResult;
 import org.apache.kafka.clients.consumer.internals.NetworkClientDelegate.UnsentRequest;
 import org.apache.kafka.common.Node;
 import org.apache.kafka.common.TopicPartition;
@@ -30,40 +29,35 @@ import org.apache.kafka.common.requests.DescribeShareGroupOffsetsResponse;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 
 /**
- * Gets a fresh lag snapshot before choosing a broker for a record-limit ShareFetch.
+ * Refreshes lag alongside record-limit ShareFetch requests and uses the most recent completed lookup.
  * All methods are called from the consumer network thread.
  */
 final class ShareFetchLagTracker {
-    private static final long MAX_LOOKUP_WAIT_MS = 100;
-    private static final long MAX_BROKER_WAIT_MS = 1_000;
-
     private final String groupId;
-    private final Map<Integer, Long> lastFetchTimesMs = new HashMap<>();
+    private final Set<Integer> fetchedBrokers = new HashSet<>();
+    private Map<TopicPartition, Long> latestLags = Map.of();
     private UnsentRequest pendingLookup;
-    private long lookupDeadlineMs;
 
     ShareFetchLagTracker(String groupId) {
         this.groupId = groupId;
     }
 
-    Optional<PollResult> maybeRefresh(Map<TopicPartition, Integer> candidates,
-                                      Optional<Node> coordinator,
-                                      long currentTimeMs) {
-        if (pendingLookup != null) {
-            if (!pendingLookup.future().isDone() && currentTimeMs < lookupDeadlineMs) {
-                return Optional.of(new PollResult(lookupDeadlineMs - currentTimeMs));
-            }
+    Optional<UnsentRequest> maybeRefresh(Map<TopicPartition, Integer> candidates, Optional<Node> coordinator) {
+        if (pendingLookup != null || coordinator.isEmpty()) {
             return Optional.empty();
         }
 
-        if (coordinator.isEmpty() || candidates.values().stream().distinct().limit(2).count() < 2) {
+        boolean hasMultipleBrokers = candidates.values().stream().distinct().limit(2).count() == 2;
+        if (!hasMultipleBrokers) {
             return Optional.empty();
         }
 
@@ -80,31 +74,28 @@ final class ShareFetchLagTracker {
         var request = new DescribeShareGroupOffsetsRequest.Builder(
             new DescribeShareGroupOffsetsRequestData().setGroups(List.of(group)));
         pendingLookup = new UnsentRequest(request, coordinator);
-        lookupDeadlineMs = currentTimeMs + MAX_LOOKUP_WAIT_MS;
-        return Optional.of(new PollResult(MAX_LOOKUP_WAIT_MS, List.of(pendingLookup)));
+        return Optional.of(pendingLookup);
     }
 
-    OptionalInt preferredBroker(Map<TopicPartition, Integer> candidates, long currentTimeMs) {
-        Map<TopicPartition, Long> partitionLags = consumeCompletedLookup(currentTimeMs);
-        if (partitionLags.isEmpty() || !partitionLags.keySet().containsAll(candidates.keySet())) {
+    OptionalInt preferredBroker(Map<TopicPartition, Integer> candidates) {
+        if (pendingLookup != null && pendingLookup.future().isDone()) {
+            latestLags = consumeCompletedLookup();
+        }
+        if (latestLags.isEmpty() || !latestLags.keySet().containsAll(candidates.keySet())) {
             // Without lag for every candidate, fall back to the existing partition rotation.
             return OptionalInt.empty();
         }
 
         Map<Integer, Long> brokerLags = new LinkedHashMap<>();
         candidates.forEach((partition, broker) -> brokerLags.merge(
-            broker, partitionLags.get(partition), (total, value) -> total + Math.min(value, Long.MAX_VALUE - total)));
-        return selectBroker(brokerLags, currentTimeMs);
+            broker, latestLags.get(partition), (total, value) -> total + Math.min(value, Long.MAX_VALUE - total)));
+        return selectBroker(brokerLags);
     }
 
-    private Map<TopicPartition, Long> consumeCompletedLookup(long currentTimeMs) {
-        if (pendingLookup == null || !pendingLookup.future().isDone()) {
-            return Map.of();
-        }
-
+    private Map<TopicPartition, Long> consumeCompletedLookup() {
         UnsentRequest completedLookup = pendingLookup;
         pendingLookup = null;
-        if (currentTimeMs >= lookupDeadlineMs || completedLookup.future().isCompletedExceptionally()) {
+        if (completedLookup.future().isCompletedExceptionally()) {
             return Map.of();
         }
         ClientResponse clientResponse = completedLookup.future().getNow(null);
@@ -135,33 +126,34 @@ final class ShareFetchLagTracker {
         return partitionLags;
     }
 
-    private OptionalInt selectBroker(Map<Integer, Long> brokerLags, long currentTimeMs) {
+    private OptionalInt selectBroker(Map<Integer, Long> brokerLags) {
+        fetchedBrokers.retainAll(brokerLags.keySet());
         int largestLagBroker = -1;
         long largestLag = 0;
-        int longestWaitingBroker = -1;
-        long longestWaitMs = -1;
+        int largestUnservedBroker = -1;
+        long largestUnservedLag = 0;
         for (var entry : brokerLags.entrySet()) {
             int broker = entry.getKey();
             long lag = entry.getValue();
-            long waitMs = currentTimeMs - lastFetchTimesMs.computeIfAbsent(broker, key -> currentTimeMs);
-            if (lag == 0) {
-                continue;
-            }
             if (lag > largestLag) {
                 largestLagBroker = broker;
                 largestLag = lag;
             }
-            if (waitMs >= MAX_BROKER_WAIT_MS && waitMs > longestWaitMs) {
-                longestWaitingBroker = broker;
-                longestWaitMs = waitMs;
+            if (lag > largestUnservedLag && !fetchedBrokers.contains(broker)) {
+                largestUnservedBroker = broker;
+                largestUnservedLag = lag;
             }
         }
 
-        int preferredBroker = longestWaitingBroker == -1 ? largestLagBroker : longestWaitingBroker;
-        return preferredBroker == -1 ? OptionalInt.empty() : OptionalInt.of(preferredBroker);
+        if (largestUnservedBroker != -1) {
+            return OptionalInt.of(largestUnservedBroker);
+        }
+        // Start a new round once all brokers with positive lag have had a turn.
+        fetchedBrokers.clear();
+        return largestLagBroker == -1 ? OptionalInt.empty() : OptionalInt.of(largestLagBroker);
     }
 
-    void onFetchSent(int broker, long currentTimeMs) {
-        lastFetchTimesMs.put(broker, currentTimeMs);
+    void onFetchSent(int broker) {
+        fetchedBrokers.add(broker);
     }
 }
