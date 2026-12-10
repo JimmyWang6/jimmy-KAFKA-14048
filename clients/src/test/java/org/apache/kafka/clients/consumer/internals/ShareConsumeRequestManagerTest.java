@@ -3979,7 +3979,7 @@ public class ShareConsumeRequestManagerTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    public void testRecordLimitSkipsZeroLagPartitionsAndKeepsTheOriginalRotation(boolean lookupFails) {
+    public void testRecordLimitSkipsPartitionsWithNoLagAndKeepsTheOriginalRotation(boolean lookupFails) {
         LogContext logContext = new LogContext();
         buildDependencies(new MetricConfig(), new ShareSubscriptionState(logContext), logContext);
         TopicPartition tp2 = new TopicPartition(topicName, 2);

@@ -106,7 +106,8 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
     private Uuid memberId;
     private boolean fetchMoreRecords = false;
     private final AtomicInteger fetchRecordsNodeId = new AtomicInteger(-1);
-    private Set<TopicPartition> latestZeroLagPartitions = Set.of();
+    // Partitions that reported zero lag in the last completed lookup.
+    private Set<TopicPartition> partitionsWithNoLag = Set.of();
     private UnsentRequest pendingLagLookup;
     private final Map<TopicPartition, TopicIdPartition> shareSessionTopicIdMap;
     private final Map<TopicIdPartition, LeaderIdAndEpoch> shareSessionLeaderMap;
@@ -181,35 +182,35 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
         resolveShareSessionLeaders(cluster);
 
         Map<TopicPartition, Integer> candidates = Map.of();
-        Set<TopicPartition> zeroLagPartitions = Set.of();
+        Set<TopicPartition> partitionsToSkip = Set.of();
         if (isShareAcquireModeRecordLimit() && coordinatorRequestManager.isPresent()) {
             candidates = fetchCandidates(cluster);
-            zeroLagPartitions = zeroLagPartitions(candidates);
+            partitionsToSkip = partitionsToSkipForFetch(candidates);
         }
 
         Set<Integer> missingNodes = new HashSet<>();
-        for (TopicPartition topicPartition : subscriptions.fetchablePartitions()) {
-            TopicIdPartition partition = shareSessionTopicIdMap.get(topicPartition);
-            if (partition == null) {
+        for (TopicPartition partition : subscriptions.fetchablePartitions()) {
+            TopicIdPartition tip = shareSessionTopicIdMap.get(partition);
+            if (tip == null) {
                 continue;
             }
-            LeaderIdAndEpoch leader = shareSessionLeaderMap.get(partition);
+            LeaderIdAndEpoch leader = shareSessionLeaderMap.get(tip);
             if (leader == null) {
                 continue;
             }
             int nodeId = leader.leaderId;
             Node node = cluster.nodeById(nodeId);
             if (node == null) {
-                shareSessionLeaderMap.remove(partition);
+                shareSessionLeaderMap.remove(tip);
                 missingNodes.add(nodeId);
                 continue;
             }
-            if (zeroLagPartitions.contains(topicPartition)) {
+            if (partitionsToSkip.contains(partition)) {
                 // Pending acknowledgements are still handled below.
                 continue;
             }
             if (nodesWithPendingRequests.contains(nodeId)) {
-                log.trace("Skipping fetch for partition {} because previous request to {} has not been processed", topicPartition, nodeId);
+                log.trace("Skipping fetch for partition {} because previous request to {} has not been processed", partition, nodeId);
             } else {
                 ShareSessionHandler handler = handlerMap.computeIfAbsent(node,
                     k -> sessionHandlers.computeIfAbsent(nodeId, n -> new ShareSessionHandler(logContext, n, memberId)));
@@ -218,25 +219,25 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
 
                 Map<TopicIdPartition, Acknowledgements> nodeAcksFromFetchMap = fetchAcknowledgementsToSend.get(nodeId);
                 if (nodeAcksFromFetchMap != null) {
-                    acknowledgementsToSend = nodeAcksFromFetchMap.remove(partition);
+                    acknowledgementsToSend = nodeAcksFromFetchMap.remove(tip);
 
                     if (acknowledgementsToSend != null) {
                         // Check if the share session epoch is valid for sending acknowledgements.
-                        if (!maybeAddAcknowledgements(handler, node, partition, acknowledgementsToSend)) {
+                        if (!maybeAddAcknowledgements(handler, node, tip, acknowledgementsToSend)) {
                             acknowledgementsToSend = null;
                         }
                     }
                 }
 
-                handler.addPartitionToFetch(partition, acknowledgementsToSend);
-                topicNamesMap.putIfAbsent(new IdAndPartition(partition.topicId(), partition.partition()), partition.topic());
+                handler.addPartitionToFetch(tip, acknowledgementsToSend);
+                topicNamesMap.putIfAbsent(new IdAndPartition(tip.topicId(), tip.partition()), tip.topic());
 
                 // Move the partition that selected the fetch broker to the end of the rotation.
                 if (isShareAcquireModeRecordLimit() && fetchRecordsNodeId.compareAndSet(-1, nodeId)) {
-                    subscriptions.movePartitionToEnd(topicPartition);
+                    subscriptions.movePartitionToEnd(partition);
                 }
 
-                log.debug("Added fetch request for partition {} to node {}", partition, nodeId);
+                log.debug("Added fetch request for partition {} to node {}", tip, nodeId);
             }
         }
 
@@ -316,8 +317,8 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
     private Map<TopicPartition, Integer> fetchCandidates(Cluster cluster) {
         Map<TopicPartition, Integer> candidates = new LinkedHashMap<>();
         for (TopicPartition topicPartition : subscriptions.fetchablePartitions()) {
-            TopicIdPartition partition = shareSessionTopicIdMap.get(topicPartition);
-            LeaderIdAndEpoch leader = shareSessionLeaderMap.get(partition);
+            TopicIdPartition tip = shareSessionTopicIdMap.get(topicPartition);
+            LeaderIdAndEpoch leader = shareSessionLeaderMap.get(tip);
             if (leader != null && cluster.nodeById(leader.leaderId) != null) {
                 candidates.put(topicPartition, leader.leaderId);
             }
@@ -347,16 +348,16 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
         return Optional.of(pendingLagLookup);
     }
 
-    private Set<TopicPartition> zeroLagPartitions(Map<TopicPartition, Integer> candidates) {
+    private Set<TopicPartition> partitionsToSkipForFetch(Map<TopicPartition, Integer> candidates) {
         if (pendingLagLookup != null && pendingLagLookup.future().isDone()) {
-            latestZeroLagPartitions = consumeCompletedLagLookup();
+            partitionsWithNoLag = consumeCompletedLagLookup();
         }
         // Keep the normal last-resort fetch when the snapshot reports all partitions empty.
-        if (latestZeroLagPartitions.isEmpty() || !hasMultipleBrokers(candidates)
-            || latestZeroLagPartitions.containsAll(candidates.keySet())) {
+        if (partitionsWithNoLag.isEmpty() || !hasMultipleBrokers(candidates)
+            || partitionsWithNoLag.containsAll(candidates.keySet())) {
             return Set.of();
         }
-        return latestZeroLagPartitions;
+        return partitionsWithNoLag;
     }
 
     private static boolean hasMultipleBrokers(Map<TopicPartition, Integer> candidates) {
@@ -377,11 +378,11 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
         if (response.throttleTimeMs() > 0 || response.hasGroupError(groupId)) {
             return Set.of();
         }
-        return zeroLagPartitions(response);
+        return readPartitionsWithNoLag(response);
     }
 
-    private Set<TopicPartition> zeroLagPartitions(DescribeShareGroupOffsetsResponse response) {
-        Set<TopicPartition> zeroLagPartitions = new HashSet<>();
+    private Set<TopicPartition> readPartitionsWithNoLag(DescribeShareGroupOffsetsResponse response) {
+        Set<TopicPartition> result = new HashSet<>();
         for (var group : response.data().groups()) {
             if (!groupId.equals(group.groupId())) {
                 continue;
@@ -389,12 +390,12 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
             for (var topic : group.topics()) {
                 for (var partition : topic.partitions()) {
                     if (partition.errorCode() == Errors.NONE.code() && partition.lag() == 0) {
-                        zeroLagPartitions.add(new TopicPartition(topic.topicName(), partition.partitionIndex()));
+                        result.add(new TopicPartition(topic.topicName(), partition.partitionIndex()));
                     }
                 }
             }
         }
-        return zeroLagPartitions;
+        return result;
     }
 
     private boolean isShareAcquireModeRecordLimit() {
