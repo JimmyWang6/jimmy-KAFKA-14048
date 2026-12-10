@@ -232,9 +232,8 @@ public class ShareConsumeRequestManager implements RequestManager, MemberStateLi
                 handler.addPartitionToFetch(tip, acknowledgementsToSend);
                 topicNamesMap.putIfAbsent(new IdAndPartition(tip.topicId(), tip.partition()), tip.topic());
 
-                // If we have not chosen a node for fetching records yet, use the first eligible partition.
-                // Move that partition to the end of the rotation so the next poll can start on a different partition.
-                // This is only applicable for record_limit mode.
+                // If we have not chosen a node for fetching records yet, choose now, and rotate the assigned partitions
+                // so the next poll starts on a different partition. This is only applicable for record_limit mode.
                 if (isShareAcquireModeRecordLimit() && fetchRecordsNodeId.compareAndSet(-1, nodeId)) {
                     subscriptions.movePartitionToEnd(partition);
                 }
